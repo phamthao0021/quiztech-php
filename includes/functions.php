@@ -200,6 +200,20 @@ if (!function_exists('requireLogin')) {
         if (!isLoggedIn()) {
             setFlash('warning', 'Vui lòng đăng nhập để tiếp tục.');
             redirect('../login.php');
+            exit;
+        }
+        $u = currentUser();
+        if (!$u || ($u['status'] ?? '') !== 'active' || !empty($u['deleted_at'])) {
+            if (session_status() === PHP_SESSION_ACTIVE) {
+                $_SESSION = [];
+                session_destroy();
+            }
+            if (session_status() === PHP_SESSION_NONE && !headers_sent()) {
+                session_start();
+            }
+            setFlash('danger', 'Tài khoản đã bị khóa hoặc không hợp lệ.');
+            redirect('../login.php');
+            exit;
         }
     }
 }
@@ -209,6 +223,7 @@ if (!function_exists('requireAdmin')) {
     {
         requireLogin();
         if (!isAdmin()) {
+            http_response_code(403);
             setFlash('danger', 'Bạn không có quyền truy cập vào khu vực Quản trị!');
             $role = function_exists('qt_current_role') ? qt_current_role() : ($_SESSION['role'] ?? 'student');
             $home = function_exists('homeForRole') ? homeForRole($role) : 'index.php';
@@ -222,6 +237,7 @@ if (!function_exists('requireTeacher')) {
     {
         requireLogin();
         if (!isTeacher()) {
+            http_response_code(403);
             setFlash('danger', 'Bạn không có quyền truy cập khu vực Giảng viên!');
             $role = function_exists('qt_current_role') ? qt_current_role() : ($_SESSION['role'] ?? 'student');
             $home = function_exists('homeForRole') ? homeForRole($role) : 'index.php';
@@ -244,6 +260,7 @@ if (!function_exists('requireRole')) {
 
         // Không bypass: mỗi role chỉ vào khu vực của mình
         if ($currentRole !== $wanted) {
+            http_response_code(403);
             setFlash('danger', 'Bạn không có quyền thực hiện thao tác này.');
             $home = function_exists('homeForRole') ? homeForRole($currentRole) : 'index.php';
             redirect('../' . ltrim($home, '/'));
@@ -279,6 +296,7 @@ if (!function_exists('verify_csrf')) {
             empty($_SESSION['csrf_token']) ||
             !hash_equals($_SESSION['csrf_token'], $_POST['csrf_token'])
         ) {
+            http_response_code(403);
             die('Lỗi bảo mật: CSRF token không hợp lệ!');
         }
     }

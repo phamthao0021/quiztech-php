@@ -154,6 +154,37 @@ require_once __DIR__ . '/config.php';
     USERS (NGƯỜI DÙNG)
     ========================== */
 
+    /**
+     * Full user dataset for admin/users.php. Deliberately separate from
+     * functions.php::getUsers($limit = 10), which serves legacy widgets.
+     * Authorization must be enforced by the calling admin controller.
+     */
+    if (!function_exists('getUsersForManagement')) {
+        function getUsersForManagement() {
+            global $pdo;
+            if (!($pdo instanceof PDO)) {
+                throw new RuntimeException('PDO connection unavailable');
+            }
+            $stmt = $pdo->query("
+                SELECT id, name, email, username, avatar, role, status,
+                       is_protected, student_code, teacher_code, phone,
+                       last_login, created_at
+                FROM users
+                WHERE deleted_at IS NULL
+                ORDER BY id DESC
+            ");
+            $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+            foreach ($rows as &$u) {
+                $u['fullname'] = $u['name'] ?? '';
+                if (empty($u['username'])) {
+                    $u['username'] = strtolower(explode('@', (string)($u['email'] ?? 'user'))[0]);
+                }
+            }
+            unset($u);
+            return $rows;
+        }
+    }
+
     if (!function_exists('getUsers')) {
         function getUsers($role = null) {
             global $pdo;
@@ -245,91 +276,108 @@ require_once __DIR__ . '/config.php';
         function updateUser($id, array $data) {
             global $pdo;
             $id = (int)$id;
+            if ($id <= 0 || !($pdo instanceof PDO)) return false;
             $existing = getUserById($id);
-            if (!$existing) {
-                return false;
-            }
-            if (function_exists('can_manage_user') && !can_manage_user($existing, 'edit')) {
-                return false;
-            }
-
-            $name   = trim((string)($data['fullname'] ?? $data['name'] ?? $existing['name']));
-            $email  = trim((string)($data['email'] ?? $existing['email']));
-            $avatar = array_key_exists('avatar', $data) ? trim((string)$data['avatar']) : ($existing['avatar'] ?? '');
-            $role   = array_key_exists('role', $data)
-                ? (function_exists('normalizeRole') ? normalizeRole($data['role']) : $data['role'])
+            if (!$existing || !function_exists('can_manage_user') || !can_manage_user($existing, 'edit')) return false;
+            $name = trim((string)($data['fullname'] ?? $data['name'] ?? $existing['name']));
+            $email = trim((string)($data['email'] ?? $existing['email']));
+            if ($name === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) return false;
+            $role = array_key_exists('role', $data)
+                ? (function_exists('normalizeRole') ? normalizeRole($data['role']) : strtolower(trim((string)$data['role'])))
                 : $existing['role'];
-
-            if (array_key_exists('role', $data)) {
-                if (function_exists('can_manage_user') && !can_manage_user($existing, 'change_role')) {
-                    $role = $existing['role'];
-                } elseif (function_exists('can_assign_role') && !can_assign_role($role)) {
-                    return false;
-                }
+            if ($role !== $existing['role'] && (!can_manage_user($existing, 'change_role') || !can_assign_role($role))) return false;
+            $protected = (int)($existing['is_protected'] ?? 0);
+            if (array_key_exists('is_protected', $data) && (int)(bool)$data['is_protected'] !== $protected) {
+                if (!can_manage_user($existing, 'set_protected')) return false;
+                $protected = (int)(bool)$data['is_protected'];
             }
-
-            // Không cho admin_test / bất kỳ ai ngoài Super Admin đổi is_protected
-            $is_protected = (int)($existing['is_protected'] ?? 0);
-            if (array_key_exists('is_protected', $data) && function_exists('can_manage_user') && can_manage_user($existing, 'set_protected')) {
-                $is_protected = (int)!empty($data['is_protected']);
-            }
-
             $fields = ['name = ?', 'email = ?', 'role = ?', 'avatar = ?', 'is_protected = ?'];
-            $params = [$name, $email, $role, $avatar !== '' ? $avatar : null, $is_protected];
-
-            if (!empty($data['password'])) {
+            $params = [$name, $email, $role, trim((string)($data['avatar'] ?? $existing['avatar'] ?? '')) ?: null, $protected];
+            if (isset($data['password']) && $data['password'] !== '') {
+                if (strlen($data['password']) < 8) return false;
                 $fields[] = 'password_hash = ?';
                 $params[] = password_hash($data['password'], PASSWORD_DEFAULT);
             }
-            if (isset($data['status']) && in_array($data['status'], ['active', 'inactive', 'blocked'], true)) {
-                if (function_exists('can_manage_user') && !can_manage_user($existing, 'lock')) {
-                    // bỏ qua status nếu không có quyền
-                } else {
-                    $fields[] = 'status = ?';
-                    $params[] = $data['status'];
-                }
+            if (array_key_exists('status', $data)) {
+                if (!in_array($data['status'], ['active','inactive','blocked'], true)) return false;
+                if ($data['status'] !== $existing['status'] && !can_manage_user($existing, 'lock')) return false;
+                $fields[] = 'status = ?';
+                $params[] = $data['status'];
             }
             if (isset($data['username']) && trim($data['username']) !== '') {
                 $fields[] = 'username = ?';
                 $params[] = trim($data['username']);
             }
-
             $params[] = $id;
             try {
-                $sql = 'UPDATE users SET ' . implode(', ', $fields) . ' WHERE id = ? AND deleted_at IS NULL';
-                $stmt = $pdo->prepare($sql);
-                return $stmt->execute($params);
-            } catch (PDOException $e) {
-                error_log('updateUser: ' . $e->getMessage());
+                $stmt = $pdo->prepare('UPDATE users SET ' . implode(', ', $fields) . ' WHERE id = ? AND deleted_at IS NULL');
+                if (!$stmt->execute($params)) return false;
+                $check = getUserById($id);
+                return $check && $check['name'] === $name && $check['email'] === $email && $check['role'] === $role;
+            } catch (Throwable $e) {
+                error_log('updateUser ID=' . $id . ': ' . $e->getMessage());
                 return false;
             }
         }
     }
 
+    /**
+     * Delete a regular user using the FK actions defined in MySQL.
+     * Never recursively delete SET NULL relations or disable FK checks.
+     * Caller must validate POST method and CSRF before invoking this function.
+     */
+    if (!function_exists('executeHardDeleteUser')) {
+        function executeHardDeleteUser(PDO $pdo, int $targetId): bool {
+            if ($targetId <= 0) {
+                return false;
+            }
+            if ($pdo->inTransaction()) {
+                error_log('[QuizTech][HardDeleteUser] Refused nested transaction');
+                return false;
+            }
+
+            try {
+                require_once __DIR__ . '/authorization.php';
+                if (!class_exists('Authorization')) {
+                    throw new RuntimeException('Authorization class unavailable');
+                }
+
+                $pdo->beginTransaction();
+                // Re-read actor and target under locks; do not trust role in session.
+                Authorization::requireUserAction($pdo, $targetId, 'delete', true);
+
+                // InnoDB applies ON DELETE CASCADE and ON DELETE SET NULL.
+                // Any RESTRICT / unexpected FK failure rolls back the operation.
+                $stmt = $pdo->prepare('DELETE FROM users WHERE id = ? AND deleted_at IS NULL');
+                $stmt->execute([$targetId]);
+                if ($stmt->rowCount() !== 1) {
+                    throw new RuntimeException('User delete affected unexpected row count');
+                }
+
+                $pdo->commit();
+                return true;
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                error_log('[QuizTech][HardDeleteUser] target=' . $targetId
+                    . ' ' . get_class($e) . ': ' . $e->getMessage());
+                return false;
+            }
+        }
+    }
+
+    // Backward-compatible entry point used by legacy admin controllers.
     if (!function_exists('deleteUser')) {
         function deleteUser($id) {
             global $pdo;
-            $id = (int)$id;
-            $existing = getUserById($id);
-            if (!$existing) {
+            $targetId = filter_var($id, FILTER_VALIDATE_INT, [
+                'options' => ['min_range' => 1]
+            ]);
+            if ($targetId === false || !($pdo instanceof PDO)) {
                 return false;
             }
-            if (function_exists('can_manage_user') && !can_manage_user($existing, 'delete')) {
-                return false;
-            }
-            try {
-                // Soft delete để giữ toàn vẹn lịch sử; fallback hard delete nếu cột thiếu
-                $stmt = $pdo->prepare("UPDATE users SET deleted_at = NOW(), status = 'inactive' WHERE id = ?");
-                return $stmt->execute([$id]);
-            } catch (PDOException $e) {
-                try {
-                    $stmt = $pdo->prepare("DELETE FROM users WHERE id = ?");
-                    return $stmt->execute([$id]);
-                } catch (PDOException $e2) {
-                    error_log('deleteUser: ' . $e2->getMessage());
-                    return false;
-                }
-            }
+            return executeHardDeleteUser($pdo, (int)$targetId);
         }
     }
 

@@ -47,12 +47,12 @@ function login($email, $password) {
     }
 
     $status = strtolower(trim((string)($user['status'] ?? 'active')));
-    if (in_array($status, ['blocked', 'inactive'], true) || !empty($user['deleted_at'])) {
+    if ($status !== 'active' || !empty($user['deleted_at'])) {
         return 'locked';
     }
 
-    $ok = password_verify($password, $user['password_hash'] ?? '')
-        || (isset($user['password']) && md5($password) === $user['password']);
+    $ok = (!empty($user['password_hash']) && password_verify((string)$password, (string)$user['password_hash'])); // RBAC-18: md5 removed
+
 
     if (!$ok) {
         return false;

@@ -673,16 +673,9 @@ if (!function_exists('render_datatable')) {
                                                 <td class="<?= e($align_class) ?>">
 
                                                     <?php
-                                                    if (is_callable($row_renderer)) {
-
-                                                        // Renderer trả về HTML
-                                                        // đã được xử lý trong users.php.
-                                                        echo $row_renderer(
-                                                            $row,
-                                                            $key
-                                                        );
-
-                                                    } else {
+if (is_callable($row_renderer)) {
+    echo $row_renderer($row, $key);
+} else {
 
                                                         echo e(
                                                             $row[$key] ?? ''
